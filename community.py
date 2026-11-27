@@ -272,7 +272,7 @@ class CommunityWorker(AuthorReplyMixin):
         with self.store.lock,self.store.db:self.store.db.execute('UPDATE callback_jobs SET done=1 WHERE id=?',(job['id'],))
     def run(self):
         if self.chat and self.client.token:
-            result=self.client.call('setWebhook',{'url':'https://visitor-notifications-production.up.railway.app/telegram/callback','secret_token':self.store.hash_key('telegram-webhook'),'allowed_updates':['callback_query','message'],'drop_pending_updates':False})
+            result=self.client.call('setWebhook',{'url':'https://cryptofork-backend-production.up.railway.app/telegram/callback','secret_token':self.store.hash_key('telegram-webhook'),'allowed_updates':['callback_query','message'],'drop_pending_updates':False})
             if result.get('ok'):logging.info('Telegram moderation webhook ready')
             else:
                 logging.error('Telegram webhook unavailable; using polling fallback')
