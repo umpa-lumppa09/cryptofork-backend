@@ -254,12 +254,57 @@ class Store(CommunityStore, LandingStore):
 
 
 def message_text(event):
-    if event['type'] == 'visit':
+    lead=html.escape(str(event['lead_id']))
+    page=html.escape(page_label(event['page'],event['article']))
+    if event['type']=='visit':
         ip=html.escape(event['ip'])
         link=('<a href="https://ipinfo.io/'+ip+'">'+ip+'</a>') if event['ip']!='недоступен' else ip
-        return (f"НОВЫЙ ПОСЕТИТЕЛЬ 👋 - Лид №{event['lead_id']}\n\n{html.escape(page_label(event['page'],event['article']))}\n\n"
-                f"IP подключения: {link}\n\nVPN/прокси: не определяется; скрытый IP недоступен")
-    return html.escape(f"Лид №{event['lead_id']}\n\nДействие: {event['action']}\n\n{page_label(event['page'],event['article'])}")
+        return ('👋 <b>Новый посетитель</b>\n'
+                + 'Лид <code>№'+lead+'</code>\n\n'
+                + '📄 '+page+'\n'
+                + '🌐 <b>IP:</b> '+link+'\n\n'
+                + '<i>Подробная аналитика · после согласия</i>')
+    action=event['action']
+    if '90 секунд без сигнала' in action:
+        heading='💤 <b>Нет сигнала 90 секунд</b>'
+        description='Вкладка могла быть закрыта или свёрнута.'
+    else:
+        heading='⚡ <b>Действие посетителя</b>'
+        description=action
+    return (heading+'\nЛид <code>№'+lead+'</code>\n\n'
+            +html.escape(description)+'\n\n📄 '+page)
+
+
+def traffic_notice_text(data):
+    def esc(value):return html.escape(str(value),quote=True)
+    titles={'view':'👋 Загрузка страницы','active':'⏱ Вкладка видима 20 секунд','cta':'🎯 Клик по кнопке вебинара','expand':'📖 Открыта полная статья','novex':'🔗 Клик по баннеру NOVEX'}
+    campaign=data.get('campaign',{});geo=data.get('geo',{})
+    country={'RU':'Россия','BY':'Беларусь','KZ':'Казахстан','UA':'Украина','PL':'Польша'}.get(geo.get('country'),geo.get('country',''))
+    cities={'Saint Petersburg':'Санкт-Петербург','St Petersburg':'Санкт-Петербург','Moscow':'Москва'}
+    city=cities.get(geo.get('city'),geo.get('city',''))
+    regions={('RU','SPE'):'Санкт-Петербург',('RU','MOW'):'Москва',('RU','MOS'):'Московская область',('RU','LEN'):'Ленинградская область'}
+    region=regions.get((geo.get('country'),geo.get('region')),geo.get('region',''))
+    place=[]
+    for value in (country,region,city):
+        if value and value not in place:place.append(value)
+    location=' · '.join(place) or 'не определён'
+    variant={'1':'1 — вебинар','2':'2 — статья','portal':'портал'}.get(data.get('variant'),data.get('variant') or 'не определён')
+    source=campaign.get('utm_source') or data.get('referrer') or 'не определён'
+    lines=['<b>'+esc(titles[data['event']])+'</b>',
+           'Загрузка <code>'+esc(data['load'][:8])+'</code>',
+           '',
+           '🌐 <b>Сайт:</b> <a href="https://'+esc(data['host']+data['path'])+'">'+esc(data['host']+data['path'])+'</a>',
+           '📄 <b>Вариант:</b> '+esc(variant),
+           '📍 <b>Регион IP ≈:</b> '+esc(location),
+           '',
+           '📣 <b>Реклама</b>',
+           'Источник: <code>'+esc(source)+'</code>']
+    if campaign.get('utm_medium'):lines.append('Канал: <code>'+esc(campaign['utm_medium'])+'</code>')
+    lines.append('Кампания: <code>'+esc(campaign.get('utm_campaign') or 'нет метки')+'</code>')
+    lines.append('Объявление: <code>'+esc(campaign.get('utm_content') or 'нет метки')+'</code>')
+    if campaign.get('utm_term'):lines.append('Аудитория: <code>'+esc(campaign['utm_term'])+'</code>')
+    lines+=['','<i>Без cookies · номер загрузки, не уникального человека</i>']
+    return '\n'.join(lines)
 
 
 class TelegramWorker:
@@ -277,16 +322,8 @@ class TelegramWorker:
             notice = self.store.db.execute('SELECT * FROM traffic_notices WHERE sent=0 AND next_try<=? ORDER BY created LIMIT 1', (time.time(),)).fetchone()
         if notice:
             data = json.loads(notice['payload'])
-            labels = {'view':'Загрузка страницы', 'active':'Страница была активна 20 секунд', 'cta':'Нажатие кнопки вебинара', 'expand':'Открытие полной статьи', 'novex':'Нажатие баннера NOVEX'}
-            campaign=data.get('campaign',{});geo=data.get('geo',{})
-            lines=['CryptoFork · Загрузка №'+data['load'][:8],labels[data['event']],data['host']+data['path'],'Вариант: '+(data.get('variant') or 'не определён')]
-            lines.append('География IP (приблизительно): '+(' / '.join(geo.get(k,'') for k in ('country','region','city') if geo.get(k)) or 'не определена'))
-            lines.append('Источник (метка/реферер): '+(campaign.get('utm_source') or data.get('referrer') or 'не определён / прямой переход'))
-            for key,label in [('utm_medium','Канал'),('utm_campaign','Кампания'),('utm_content','Объявление'),('utm_term','Метка аудитории')]:
-                lines.append(label+': '+(campaign.get(key) or 'не задано'))
-            lines.append('Без cookies, постоянного ID и сохранения IP. Это загрузка, а не подтверждённый уникальный человек.')
-            text='\n'.join(lines)
-            result = self.sender({'chat_id':self.chat,'text':text,'link_preview_options':{'is_disabled':True}})
+            text=traffic_notice_text(data)
+            result = self.sender({'chat_id':self.chat,'text':text,'parse_mode':'HTML','link_preview_options':{'is_disabled':True}})
             with self.store.lock, self.store.db:
                 if result.get('ok'):
                     self.store.db.execute('UPDATE traffic_notices SET sent=1 WHERE id=?',(notice['id'],))
