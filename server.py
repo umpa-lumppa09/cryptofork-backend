@@ -506,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.settimeout(5)
                 data=json.loads(self.rfile.read(size))
                 if not isinstance(data,dict): raise ValueError()
-                if data.get('event') not in ('view','active','cta','expand','novex','load_ready','load_problem','load_unknown','page_exit'): raise ValueError()
+                if data.get('event') not in ('view','active','cta','expand','novex','load_ready','load_problem','load_unknown','page_exit','engaged','scroll','server_request'): raise ValueError()
                 import uuid
                 uuid.UUID(data.get('id',''));uuid.UUID(data.get('load',''))
                 origin=urlsplit(data.get('origin',''))
@@ -520,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
                     return ''.join(c for c in value if ord(c)>=32 and ord(c)!=127)[:160]
                 campaign=data.get('campaign',{})
                 if not isinstance(campaign,dict):raise ValueError()
-                clean['campaign']={k:text(campaign.get(k,'')) for k in ('utm_source','utm_medium','utm_campaign','utm_content','utm_term')}
+                clean['campaign']={k:text(campaign.get(k,'')) for k in ('utm_source','utm_medium','utm_campaign','utm_content','utm_term','utm_placement')}
                 geo=data.get('geo',{})
                 if not isinstance(geo,dict):raise ValueError()
                 clean['geo']={k:text(geo.get(k,'')) for k in ('country','region','city')}
@@ -536,9 +536,17 @@ class Handler(BaseHTTPRequestHandler):
                     value=diagnostic.get(name)
                     if type(value) is int and 0<=value<=limit:details[name]=value
                 if type(diagnostic.get('webdriver')) is bool:details['webdriver']=diagnostic['webdriver']
-                for name in ('client_time','started_at','language','visibility'):
+                for name in ('telemetry_version','client_time','started_at','language','visibility'):
                     if isinstance(diagnostic.get(name),str):details[name]=text(diagnostic[name])[:40]
                 clean['diagnostics']=details
+                clean['proxy_version']=text(data.get('proxy_version',''))
+                if data['event']=='server_request':
+                    method=data.get('request_method')
+                    if method not in ('GET','HEAD'):raise ValueError()
+                    clean['request_method']=method
+                    clean['response_status']=200
+                    clean['sec_fetch_dest']=text(data.get('sec_fetch_dest',''))
+                    clean['sec_fetch_mode']=text(data.get('sec_fetch_mode',''))
                 if data['event'] in ('load_ready','load_problem','load_unknown'):
                     health=data.get('health')
                     if not isinstance(health,dict):raise ValueError()
@@ -551,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
                     pending=self.server.store.db.execute('SELECT count(*) FROM traffic_notices WHERE sent=0').fetchone()[0]
                     if pending>=1000:return self.reply(429,{'error':'queue_full'})
                     self.server.store.db.execute('INSERT OR IGNORE INTO traffic_notices(id,payload,created) VALUES(?,?,?)',(data['id'],json.dumps(clean),time.time()))
-                    if data['event']=='page_exit':self.server.store.db.execute('UPDATE traffic_notices SET sent=1 WHERE id=?',(data['id'],))
+                    if data['event'] in ('page_exit','engaged','scroll','server_request'):self.server.store.db.execute('UPDATE traffic_notices SET sent=1 WHERE id=?',(data['id'],))
                 return self.reply(200,{'ok':True})
             except (ValueError,TypeError,KeyError,OSError):
                 return self.reply(400,{'error':'invalid_request'})
