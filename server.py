@@ -277,7 +277,7 @@ def message_text(event):
 
 def traffic_notice_text(data):
     def esc(value):return html.escape(str(value),quote=True)
-    titles={'view':'👋 Загрузка страницы','active':'⏱ Вкладка видима 20 секунд','cta':'🎯 Клик по кнопке вебинара','expand':'📖 Открыта полная статья','novex':'🔗 Клик по баннеру NOVEX'}
+    titles={'view':'👋 Страница открыта · скрипт запущен','active':'⏱ Вкладка видима 20 секунд','cta':'🎯 Клик по кнопке вебинара','expand':'📖 Открыта полная статья','novex':'🔗 Клик по баннеру NOVEX','load_ready':'✅ Основной контент отображён','load_problem':'⚠️ Проблема загрузки страницы','load_unknown':'⏳ Загрузка не подтверждена за 20 секунд'}
     campaign=data.get('campaign',{});geo=data.get('geo',{})
     country={'RU':'Россия','BY':'Беларусь','KZ':'Казахстан','UA':'Украина','PL':'Польша'}.get(geo.get('country'),geo.get('country',''))
     cities={'Saint Petersburg':'Санкт-Петербург','St Petersburg':'Санкт-Петербург','Moscow':'Москва'}
@@ -303,6 +303,15 @@ def traffic_notice_text(data):
     lines.append('Кампания: <code>'+esc(campaign.get('utm_campaign') or 'нет метки')+'</code>')
     lines.append('Объявление: <code>'+esc(campaign.get('utm_content') or 'нет метки')+'</code>')
     if campaign.get('utm_term'):lines.append('Аудитория: <code>'+esc(campaign['utm_term'])+'</code>')
+    health=data.get('health')
+    if health:
+        states={'ok':'✅ готово','error':'❌ ошибка','pending':'⏳ не подтверждено','na':'— не требуется'}
+        lines+=['','<b>Проверка загрузки</b>']
+        for key,label in [('text','Заголовок отображается'),('css','Стили подключены'),('image','Главное изображение'),('comments','API комментариев')]:
+            lines.append(label+': '+states[health[key]])
+        lines.append('Время проверки: <b>'+esc(f"{health['elapsed']/1000:.1f}")+' сек.</b>')
+        if data['event']=='load_ready':lines.append('<i>Проверен основной контент. Это не гарантия загрузки всех элементов и не подтверждение человека.</i>')
+        elif data['event']=='load_unknown':lines.append('<i>Подтверждение не получено вовремя. Возможны медленная сеть или фоновая вкладка.</i>')
     lines+=['','<i>Без cookies · номер загрузки, не уникального человека</i>']
     return '\n'.join(lines)
 
@@ -496,7 +505,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.settimeout(5)
                 data=json.loads(self.rfile.read(size))
                 if not isinstance(data,dict): raise ValueError()
-                if data.get('event') not in ('view','active','cta','expand','novex'): raise ValueError()
+                if data.get('event') not in ('view','active','cta','expand','novex','load_ready','load_problem','load_unknown'): raise ValueError()
                 import uuid
                 uuid.UUID(data.get('id',''));uuid.UUID(data.get('load',''))
                 origin=urlsplit(data.get('origin',''))
@@ -518,6 +527,14 @@ class Handler(BaseHTTPRequestHandler):
                 referrer=text(data.get('referrer',''))
                 if referrer and (not re.fullmatch(r'[a-zA-Z0-9.-]{1,160}',referrer)):referrer=''
                 clean['referrer']=referrer
+                if data['event'] in ('load_ready','load_problem','load_unknown'):
+                    health=data.get('health')
+                    if not isinstance(health,dict):raise ValueError()
+                    allowed_states=('ok','error','pending','na')
+                    if any(health.get(k) not in allowed_states for k in ('text','css','image','comments')):raise ValueError()
+                    elapsed=health.get('elapsed')
+                    if type(elapsed) is not int or not 0<=elapsed<=3600000:raise ValueError()
+                    clean['health']={k:health[k] for k in ('text','css','image','comments','elapsed')}
                 with self.server.store.lock,self.server.store.db:
                     pending=self.server.store.db.execute('SELECT count(*) FROM traffic_notices WHERE sent=0').fetchone()[0]
                     if pending>=1000:return self.reply(429,{'error':'queue_full'})
