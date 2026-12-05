@@ -312,6 +312,7 @@ def traffic_notice_text(data):
         lines.append('Время проверки: <b>'+esc(f"{health['elapsed']/1000:.1f}")+' сек.</b>')
         if data['event']=='load_ready':lines.append('<i>Проверен основной контент. Это не гарантия загрузки всех элементов и не подтверждение человека.</i>')
         elif data['event']=='load_unknown':lines.append('<i>Подтверждение не получено вовремя. Возможны медленная сеть или фоновая вкладка.</i>')
+    if data.get('diagnostics',{}).get('webdriver') is True:lines+=['','🤖 <b>Браузер сообщает об автоматизации</b> — это признак, не доказательство бота.']
     lines+=['','<i>Без cookies · номер загрузки, не уникального человека</i>']
     return '\n'.join(lines)
 
@@ -505,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.settimeout(5)
                 data=json.loads(self.rfile.read(size))
                 if not isinstance(data,dict): raise ValueError()
-                if data.get('event') not in ('view','active','cta','expand','novex','load_ready','load_problem','load_unknown'): raise ValueError()
+                if data.get('event') not in ('view','active','cta','expand','novex','load_ready','load_problem','load_unknown','page_exit'): raise ValueError()
                 import uuid
                 uuid.UUID(data.get('id',''));uuid.UUID(data.get('load',''))
                 origin=urlsplit(data.get('origin',''))
@@ -527,6 +528,17 @@ class Handler(BaseHTTPRequestHandler):
                 referrer=text(data.get('referrer',''))
                 if referrer and (not re.fullmatch(r'[a-zA-Z0-9.-]{1,160}',referrer)):referrer=''
                 clean['referrer']=referrer
+                clean['user_agent']=''.join(c for c in str(data.get('user_agent','')) if 32<=ord(c)!=127)[:512]
+                diagnostic=data.get('diagnostics',{})
+                if not isinstance(diagnostic,dict):raise ValueError()
+                details={}
+                for name,limit in [('elapsed_ms',86400000),('visible_ms',86400000),('interactions',10000),('max_scroll',100),('js_errors',1000),('resource_errors',1000),('ttfb_ms',3600000),('dom_ms',3600000),('load_ms',3600000)]:
+                    value=diagnostic.get(name)
+                    if type(value) is int and 0<=value<=limit:details[name]=value
+                if type(diagnostic.get('webdriver')) is bool:details['webdriver']=diagnostic['webdriver']
+                for name in ('client_time','started_at','language','visibility'):
+                    if isinstance(diagnostic.get(name),str):details[name]=text(diagnostic[name])[:40]
+                clean['diagnostics']=details
                 if data['event'] in ('load_ready','load_problem','load_unknown'):
                     health=data.get('health')
                     if not isinstance(health,dict):raise ValueError()
@@ -539,6 +551,7 @@ class Handler(BaseHTTPRequestHandler):
                     pending=self.server.store.db.execute('SELECT count(*) FROM traffic_notices WHERE sent=0').fetchone()[0]
                     if pending>=1000:return self.reply(429,{'error':'queue_full'})
                     self.server.store.db.execute('INSERT OR IGNORE INTO traffic_notices(id,payload,created) VALUES(?,?,?)',(data['id'],json.dumps(clean),time.time()))
+                    if data['event']=='page_exit':self.server.store.db.execute('UPDATE traffic_notices SET sent=1 WHERE id=?',(data['id'],))
                 return self.reply(200,{'ok':True})
             except (ValueError,TypeError,KeyError,OSError):
                 return self.reply(400,{'error':'invalid_request'})
