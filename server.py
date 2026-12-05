@@ -116,6 +116,7 @@ class Store(CommunityStore, LandingStore):
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.execute('PRAGMA busy_timeout=5000')
+        self.db.execute('CREATE TABLE IF NOT EXISTS traffic_notices(id TEXT PRIMARY KEY, payload TEXT NOT NULL, created REAL NOT NULL, sent INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_try REAL NOT NULL DEFAULT 0)')
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS leads(id INTEGER PRIMARY KEY AUTOINCREMENT, key_hash TEXT NOT NULL UNIQUE, created REAL NOT NULL);
@@ -272,6 +273,28 @@ class TelegramWorker:
         return self.client.call('sendMessage', payload)
 
     def once(self):
+        with self.store.lock:
+            notice = self.store.db.execute('SELECT * FROM traffic_notices WHERE sent=0 AND next_try<=? ORDER BY created LIMIT 1', (time.time(),)).fetchone()
+        if notice:
+            data = json.loads(notice['payload'])
+            labels = {'view':'Загрузка страницы', 'active':'Страница была активна 20 секунд', 'cta':'Нажатие кнопки вебинара', 'expand':'Открытие полной статьи', 'novex':'Нажатие баннера NOVEX'}
+            campaign=data.get('campaign',{});geo=data.get('geo',{})
+            lines=['CryptoFork · Загрузка №'+data['load'][:8],labels[data['event']],data['host']+data['path'],'Вариант: '+(data.get('variant') or 'не определён')]
+            lines.append('География IP (приблизительно): '+(' / '.join(geo.get(k,'') for k in ('country','region','city') if geo.get(k)) or 'не определена'))
+            lines.append('Источник (метка/реферер): '+(campaign.get('utm_source') or data.get('referrer') or 'не определён / прямой переход'))
+            for key,label in [('utm_medium','Канал'),('utm_campaign','Кампания'),('utm_content','Объявление'),('utm_term','Метка аудитории')]:
+                lines.append(label+': '+(campaign.get(key) or 'не задано'))
+            lines.append('Без cookies, постоянного ID и сохранения IP. Это загрузка, а не подтверждённый уникальный человек.')
+            text='\n'.join(lines)
+            result = self.sender({'chat_id':self.chat,'text':text,'link_preview_options':{'is_disabled':True}})
+            with self.store.lock, self.store.db:
+                if result.get('ok'):
+                    self.store.db.execute('UPDATE traffic_notices SET sent=1 WHERE id=?',(notice['id'],))
+                else:
+                    delay = max(30, int(result.get('parameters',{}).get('retry_after',0)))
+                    self.store.db.execute('UPDATE traffic_notices SET attempts=attempts+1,next_try=? WHERE id=?',(time.time()+delay,notice['id']))
+                self.store.db.execute('DELETE FROM traffic_notices WHERE created<?',(time.time()-7*86400,))
+            return True
         event = self.store.next_event()
         if not event:
             return False
@@ -427,6 +450,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.close_connection = True
+        if self.path == '/api/traffic':
+            if not self.server.proxy_secret or not hmac.compare_digest(self.headers.get('X-CF-Proxy-Key',''),self.server.proxy_secret):
+                return self.reply(403, {'error':'denied'})
+            try:
+                size=int(self.headers.get('Content-Length','0'))
+                if not 0<size<=4096: return self.reply(400,{'error':'invalid_size'})
+                self.connection.settimeout(5)
+                data=json.loads(self.rfile.read(size))
+                if not isinstance(data,dict): raise ValueError()
+                if data.get('event') not in ('view','active','cta','expand','novex'): raise ValueError()
+                import uuid
+                uuid.UUID(data.get('id',''));uuid.UUID(data.get('load',''))
+                origin=urlsplit(data.get('origin',''))
+                if origin.scheme!='https' or origin.path not in ('','/') or origin.query or origin.fragment or origin.username: raise ValueError()
+                if origin.hostname not in ('cryptofork.net','www.cryptofork.net','cryptofork.club','www.cryptofork.club'): raise ValueError()
+                path=data.get('path','')
+                if not isinstance(path,str) or not path.startswith('/') or len(path)>180 or any(c in path for c in ('?','#','\\','\n','\r')): raise ValueError()
+                clean={k:data[k] for k in ('id','load','event','path')};clean['host']=origin.hostname
+                def text(value):
+                    if not isinstance(value,str):return ''
+                    return ''.join(c for c in value if ord(c)>=32 and ord(c)!=127)[:160]
+                campaign=data.get('campaign',{})
+                if not isinstance(campaign,dict):raise ValueError()
+                clean['campaign']={k:text(campaign.get(k,'')) for k in ('utm_source','utm_medium','utm_campaign','utm_content','utm_term')}
+                geo=data.get('geo',{})
+                if not isinstance(geo,dict):raise ValueError()
+                clean['geo']={k:text(geo.get(k,'')) for k in ('country','region','city')}
+                clean['variant']=text(data.get('variant',''))
+                referrer=text(data.get('referrer',''))
+                if referrer and (not re.fullmatch(r'[a-zA-Z0-9.-]{1,160}',referrer)):referrer=''
+                clean['referrer']=referrer
+                with self.server.store.lock,self.server.store.db:
+                    pending=self.server.store.db.execute('SELECT count(*) FROM traffic_notices WHERE sent=0').fetchone()[0]
+                    if pending>=1000:return self.reply(429,{'error':'queue_full'})
+                    self.server.store.db.execute('INSERT OR IGNORE INTO traffic_notices(id,payload,created) VALUES(?,?,?)',(data['id'],json.dumps(clean),time.time()))
+                return self.reply(200,{'ok':True})
+            except (ValueError,TypeError,KeyError,OSError):
+                return self.reply(400,{'error':'invalid_request'})
         if self.path == '/api/landing':
             return self.landing_request()
         if self.auth_request():return
